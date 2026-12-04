@@ -10,6 +10,7 @@
   >
 </head>
 <body class="bg-light">
+  {% from "_actions.html" import post_action %}
   <div class="container py-5">
     <div class="d-flex justify-content-between align-items-center mb-4">
       <h1 class="h3 mb-0">Browse Tasks</h1>
@@ -24,7 +25,9 @@
       {% endif %}
     {% endwith %}
 
-    {% if tasks %}
+    {% if browse_unavailable %}
+      <div class="alert alert-danger" role="alert">Browse Tasks is temporarily unavailable. Please try again.</div>
+    {% elif tasks %}
       <div class="row g-4">
         {% for task in tasks %}
           <div class="col-md-6 col-lg-4">
@@ -36,13 +39,13 @@
                 <ul class="list-group list-group-flush mb-3">
                   <li class="list-group-item px-0"><strong>Credits:</strong> {{ task.credits }}</li>
                   <li class="list-group-item px-0"><strong>Duration:</strong> {{ task.duration }}</li>
-                  <li class="list-group-item px-0"><strong>Deadline:</strong> {{ task.deadline }}</li>
+                  <li class="list-group-item px-0"><strong>Deadline:</strong> {% include "_task_deadline.html" %}</li>
                   <li class="list-group-item px-0"><strong>Posted by:</strong> {{ task.creator_name or 'Unknown' }}</li>
                 </ul>
 
-                <a href="/accept-task/{{ task._id }}" class="btn btn-success w-100 mt-auto">
-                  Accept Task
-                </a>
+                <div class="mt-auto">
+                  {{ post_action(url_for('tasks.accept_task', task_id=task._id), 'Accept Task', 'btn-success w-100') }}
+                </div>
               </div>
             </div>
           </div>
@@ -51,12 +54,14 @@
     {% else %}
       <div class="card border-0 shadow-sm">
         <div class="card-body text-center py-5">
-          <p class="mb-0 text-muted">No live tasks are available right now.</p>
+          <p class="mb-1">No live tasks are available right now.</p>
+          <p class="mb-0 text-muted">Browse shows unassigned tasks from other users with future deadlines.</p>
         </div>
       </div>
     {% endif %}
   </div>
 
+  <script src="{{ url_for('static', filename='task_deadlines.js') }}" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>

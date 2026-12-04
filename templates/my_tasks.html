@@ -10,11 +10,23 @@
   >
 </head>
 <body class="bg-light">
+  {% from "_actions.html" import post_action %}
   <div class="container py-5">
     <div class="d-flex justify-content-between align-items-center mb-4">
       <h1 class="h3 mb-0">My Tasks</h1>
-      <a href="{{ url_for('tasks.dashboard') }}" class="btn btn-outline-secondary">Back to Dashboard</a>
+      <div class="d-flex gap-2">
+        <a href="{{ url_for('tasks.credit_history') }}" class="btn btn-outline-secondary">Credit History</a>
+        <a href="{{ url_for('tasks.dashboard') }}" class="btn btn-outline-secondary">Back to Dashboard</a>
+      </div>
     </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for category, message in messages %}
+          <div class="alert alert-{{ category }}" role="alert">{{ message }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
 
     <div class="row g-4">
       <div class="col-md-6">
@@ -27,19 +39,24 @@
                 <div class="border rounded p-3 mb-3 bg-white">
                   <p class="mb-1"><strong>Title:</strong> {{ task.title }}</p>
                   <p class="mb-1"><strong>Credits:</strong> {{ task.credits }}</p>
+                  <p class="mb-1"><strong>Deadline:</strong> {% include "_task_deadline.html" %}</p>
                   <p class="mb-0">
                     <strong>Status:</strong>
-                    <span class="badge bg-info">{{ task.status }}</span>
+                    <span class="badge {{ 'bg-secondary' if task.status in ('cancelled', 'incomplete') else 'bg-info' }}">{{ task.status }}</span>
+                    {% if task.overdue %}
+                      <span class="badge bg-warning text-dark">Overdue</span>
+                    {% endif %}
                   </p>
-                  {% if task.status == "live" %}
-                    <a href="/delete-task/{{ task._id }}" class="btn btn-danger btn-sm mt-2">
-                      Delete Task
-                    </a>
+                  {% if task.status == "live" and task.deadline is defined and task.deadline.isoformat is defined %}
+                    {{ post_action(url_for('tasks.cancel_task', task_id=task._id), 'Cancel Task',
+                                   'btn-danger btn-sm mt-2', 'Cancel this task and refund its reserved credits?') }}
                   {% endif %}
                   {% if task.status == "accepted" %}
-                    <a href="/complete-task/{{ task._id }}" class="btn btn-primary mt-2">
-                      Mark Completed
-                    </a>
+                    {{ post_action(url_for('tasks.complete_task', task_id=task._id), 'Mark Completed', 'btn-primary mt-2') }}
+                    {% if task.overdue %}
+                      {{ post_action(url_for('tasks.mark_incomplete', task_id=task._id), 'Mark as Incomplete',
+                                     'btn-outline-danger mt-2', 'Mark this task incomplete? Reserved credits will be returned to you. The helper will receive no reward.') }}
+                    {% endif %}
                   {% endif %}
                 </div>
               {% endfor %}
@@ -60,9 +77,13 @@
                 <div class="border rounded p-3 mb-3 bg-white">
                   <p class="mb-1"><strong>Title:</strong> {{ task.title }}</p>
                   <p class="mb-1"><strong>Credits:</strong> {{ task.credits }}</p>
+                  <p class="mb-1"><strong>Deadline:</strong> {% include "_task_deadline.html" %}</p>
                   <p class="mb-0">
                     <strong>Status:</strong>
-                    <span class="badge bg-info">{{ task.status }}</span>
+                    <span class="badge {{ 'bg-secondary' if task.status in ('cancelled', 'incomplete') else 'bg-info' }}">{{ task.status }}</span>
+                    {% if task.overdue %}
+                      <span class="badge bg-warning text-dark">Overdue</span>
+                    {% endif %}
                   </p>
                 </div>
               {% endfor %}
@@ -75,6 +96,7 @@
     </div>
   </div>
 
+  <script src="{{ url_for('static', filename='task_deadlines.js') }}" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>

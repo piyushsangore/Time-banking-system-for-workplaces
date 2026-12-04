@@ -10,6 +10,7 @@
   >
 </head>
 <body class="bg-light">
+  {% from "_actions.html" import csrf_field %}
   <div class="container py-5">
     <div class="row justify-content-center">
       <div class="col-md-8 col-lg-7">
@@ -40,6 +41,7 @@
             </div>
 
             <form method="post" action="{{ url_for('tasks.post_task') }}" id="postTaskForm">
+              {{ csrf_field() }}
               <div class="mb-3">
                 <label for="title" class="form-label">Title</label>
                 <input type="text" class="form-control" id="title" name="title" required>
@@ -69,7 +71,10 @@
 
               <div class="mb-4">
                 <label for="deadline" class="form-label">Deadline</label>
-                <input type="datetime-local" class="form-control" id="deadline" name="deadline" required>
+                <input type="datetime-local" class="form-control" id="deadline" name="deadline" aria-describedby="deadlineTimezone" required>
+                <input type="hidden" id="deadlineOffset" name="deadline_offset">
+                <div class="form-text">Timezone <span id="deadlineTimezone">from your browser</span></div>
+                <noscript><div class="form-text">Enable JavaScript to submit a deadline in your timezone.</div></noscript>
               </div>
 
               <div class="d-grid">
@@ -84,6 +89,10 @@
 
   <script>
     const form = document.getElementById('postTaskForm');
+    const deadlineInput = document.getElementById('deadline');
+    const deadlineOffset = document.getElementById('deadlineOffset');
+    document.getElementById('deadlineTimezone').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
     const creditsInput = document.getElementById('credits');
     const creditsError = document.getElementById('creditsError');
     const currentCredits = Number("{{ user.credits }}") || 0;
@@ -97,10 +106,24 @@
 
     creditsInput.addEventListener('input', validateCredits);
 
+    deadlineInput.addEventListener('input', () => deadlineInput.setCustomValidity(''));
     form.addEventListener('submit', function (event) {
       if (!validateCredits()) {
         event.preventDefault();
+        return;
       }
+
+      const selected = new Date(deadlineInput.value);
+      const offset = selected.getTimezoneOffset();
+      // A clock change can normalize a local time that never occurs.
+      if (!Number.isFinite(offset) ||
+          new Date(selected.getTime() - offset * 60_000).toISOString().slice(0, 16) !== deadlineInput.value) {
+        deadlineInput.setCustomValidity('Choose a valid time in your browser timezone.');
+        deadlineInput.reportValidity();
+        event.preventDefault();
+        return;
+      }
+      deadlineOffset.value = offset;
     });
   </script>
 

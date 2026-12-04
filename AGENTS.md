@@ -1,5 +1,11 @@
 # Time Banking System – Development Guidelines
 
+## Agent change history and code review
+
+- Read [AGENT_CHANGELOG.md](AGENT_CHANGELOG.md) and inspect the affected code paths before substantial changes.
+- Reuse existing code where it fits. Review affected files for duplication and unnecessary complexity, verify consumers before removing code, and add focused regression tests.
+- Append a dated entry for each meaningful completed change. Explain the technical decisions, verification results, any failures or gaps, and remaining manual actions. Preserve earlier entries.
+
 ## Technology Stack
 
 - Backend: Python and Flask
@@ -20,7 +26,7 @@
 9. Never commit virtual environments or confidential files.
 10. Use a separate test database for destructive or integration tests.
 11. Test modified functionality before declaring a task complete.
-12. Never push, merge or deploy without explicit user approval.
+12. Never commit, push, merge or deploy without explicit user approval.
 13. Avoid unnecessary dependencies and major architectural changes.
 14. Report failed tests and unresolved issues honestly.
 
@@ -46,3 +52,4 @@ For every substantial task:
 - Preserve accurate task lifecycle states.
 - Maintain database consistency.
 - Never modify production database records during testing.
+- Obtain explicit authorization before modifying production data.

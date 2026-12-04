@@ -1,11 +1,20 @@
+# Virtual Environments
+.venv/
 venv/
 
+# Python Cache & Logs
 __pycache__/
 *.pyc
+.pytest_cache/
+*.log
 
-# Secrets (VERY IMPORTANT)
+# Secrets & Environment Variables (VERY IMPORTANT)
 client_secret.json
+.env
+.env.*
+!.env.example
 
-# OS files
+# IDE & OS Files
+.vscode/
 .DS_Store
 Thumbs.db

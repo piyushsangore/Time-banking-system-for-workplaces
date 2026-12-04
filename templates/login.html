@@ -10,6 +10,7 @@
   >
 </head>
 <body class="bg-light">
+  {% from "_actions.html" import csrf_field %}
   <div class="container py-5">
     <div class="row justify-content-center">
       <div class="col-md-6 col-lg-5">
@@ -33,6 +34,7 @@
             {% endif %}
 
             <form method="post" action="{{ url_for('auth.login') }}">
+              {{ csrf_field() }}
               <div class="mb-3">
                 <label for="email" class="form-label">Email</label>
                 <input type="email" class="form-control" id="email" name="email" required>
