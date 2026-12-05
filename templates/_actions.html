@@ -1,0 +1,11 @@
+{% macro csrf_field() %}
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+{% endmacro %}
+
+{% macro post_action(action, label, classes, confirmation=None, return_query='') %}
+  <form method="post" action="{{ action }}"{% if confirmation %} data-confirm="{{ confirmation }}" onsubmit="return window.confirm(this.dataset.confirm)"{% endif %}>
+    {{ csrf_field() }}
+    {% if return_query %}<input type="hidden" name="return_query" value="{{ return_query }}">{% endif %}
+    <button type="submit" class="btn {{ classes }}">{{ label }}</button>
+  </form>
+{% endmacro %}

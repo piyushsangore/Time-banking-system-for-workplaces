@@ -1,19 +1,27 @@
 from pymongo import MongoClient
-
-from config import Config
+from pymongo.errors import PyMongoError
 
 
 def main() -> None:
-    uri = Config.MONGO_URI
-    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    from config import Config
 
-    # Force a real connection attempt.
-    client.admin.command("ping")
+    try:
+        with MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=5000) as client:
+            topology = client.admin.command('hello')
+            client.admin.command('ping')
 
-    db = client["timebank"]
+            wire_version = topology.get('maxWireVersion', 0)
+            transactions_supported = topology.get('logicalSessionTimeoutMinutes') is not None and (
+                (bool(topology.get('setName')) and wire_version >= 7)
+                or (topology.get('msg') == 'isdbgrid' and wire_version >= 8)
+            )
+            if not transactions_supported:
+                raise SystemExit('MongoDB is reachable, but its topology does not support transactions.')
 
-    print("Connected to MongoDB")
-    print(db.list_collection_names())
+            print('MongoDB is reachable and its topology supports transactions.')
+            print(client[Config.MONGO_DB_NAME].list_collection_names())
+    except PyMongoError as error:
+        raise SystemExit(f'MongoDB connection check failed ({type(error).__name__}).') from None
 
 
 if __name__ == "__main__":

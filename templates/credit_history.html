@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% from "_pagination.html" import page_controls with context %}
+{% block title %}Credit History{% endblock %}
+{% block heading %}Credit History{% endblock %}
+{% block intro %}<p>Review credits earned, spent and refunded.</p>{% endblock %}
+{% block content %}
+  <div class="ledger-summary surface">
+    <p class="ledger-balance"><span>Available credits</span><strong>{{ user.credits }}</strong></p>
+    <p>This history starts when credit recording was introduced. Your available balance may include earlier activity.</p>
+  </div>
+  <nav class="filter-links" aria-label="Transaction filter">
+    {% for option in filters %}
+      <a class="btn btn-outline-secondary" href="{{ url_for('tasks.credit_history', filter=option, per_page=page_filters.per_page) }}"
+         {% if selection == option %}aria-current="page"{% endif %}>{{ option|capitalize }}</a>
+    {% endfor %}
+  </nav>
+  {% set labels = {
+    'registration_bonus': 'Registration bonus', 'task_posted': 'Task posted',
+    'task_completed': 'Task reward', 'task_cancelled': 'Cancellation refund',
+    'task_expired': 'Expiry refund', 'task_incomplete': 'Incomplete task refund'
+  } %}
+  {% if entries %}
+    <div class="surface">
+      <table class="ledger-table" role="table" aria-label="Credit transactions">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Transaction</th>
+            <th scope="col" role="columnheader">Task</th>
+            <th scope="col" role="columnheader">Credits</th>
+            <th scope="col" role="columnheader">Balance after</th>
+            <th scope="col" role="columnheader">Date</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {% for entry in entries %}
+            <tr role="row">
+              <td class="ledger-type" role="cell">{{ labels[entry.type] }}</td>
+              <td class="ledger-task" role="cell">{% if entry.task_id %}{{ titles.get(entry.task_id) or ('Task ' ~ entry.task_id) }}{% else %}—{% endif %}</td>
+              <td class="ledger-amount {{ 'credit-in' if entry.amount > 0 else 'credit-out' }}" role="cell">{{ '%+d'|format(entry.amount) }}</td>
+              <td class="ledger-after" role="cell"><span class="mobile-ledger-label" aria-hidden="true">Balance after </span>{{ entry.balance_after }}</td>
+              <td class="ledger-date" role="cell"><time datetime="{{ entry.created_at.isoformat() }}" data-local-deadline>{{ entry.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</time></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if request.args.get('before') or next_page %}
+      <nav class="page-links" aria-label="Transaction pages">
+        {% if request.args.get('before') %}<a class="btn btn-outline-secondary" href="{{ url_for('tasks.credit_history', filter=selection) }}">Latest</a>{% endif %}
+        {% if next_page %}<a class="btn btn-outline-secondary" href="{{ url_for('tasks.credit_history', filter=selection, before=next_page) }}">Older transactions <span aria-hidden="true">→</span></a>{% endif %}
+      </nav>
+    {% endif %}
+  {% else %}
+    <section class="empty-state"><h2>No recorded transactions for this filter.</h2></section>
+  {% endif %}
+  {% if pagination %}{{ page_controls(pagination, page_filters, entries|length, 'Credit History') }}{% endif %}
+{% endblock %}
+{% block scripts %}
+  {% if entries %}<script src="{{ url_for('static', filename='task_deadlines.js') }}" defer></script>{% endif %}
+{% endblock %}

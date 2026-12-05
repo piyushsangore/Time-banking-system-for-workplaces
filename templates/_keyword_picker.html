@@ -1,0 +1,54 @@
+{% macro keyword_options(allow_other) %}
+  <label class="form-label keyword-search">
+    Search keywords
+    <input type="search" class="form-control" data-search maxlength="40">
+  </label>
+  <div class="tags keyword-options" data-options></div>
+  <button type="button" class="btn btn-sm btn-outline-secondary" data-more hidden>More keywords</button>
+  {% if allow_other %}
+    <div class="keyword-custom">
+      <button type="button" class="btn btn-sm btn-outline-secondary" data-other>Other</button>
+      <div class="keyword-custom-fields" data-custom hidden>
+        <label class="form-label">
+          New keyword
+          <input type="text" class="form-control" data-custom-input maxlength="40">
+        </label>
+        <button type="button" class="btn btn-sm btn-primary" data-add>Add keyword</button>
+      </div>
+    </div>
+  {% endif %}
+  <p class="form-text" data-keyword-message role="status"></p>
+{% endmacro %}
+
+{% macro keyword_selection(selected) %}
+  <div class="tags keyword-selection" data-selected>
+    {% for key, label in selected.items() %}
+      <input type="hidden" name="keywords" value="{{ key }}" data-label="{{ label }}">
+    {% endfor %}
+  </div>
+{% endmacro %}
+
+{% macro keyword_picker(selected, allow_other=false, live_only=true) %}
+  <div data-keyword-picker data-options-url="{{ url_for('tasks.keyword_options') }}"
+       data-live="{{ 'true' if live_only and not allow_other else 'false' }}"
+       data-max="{{ 5 if allow_other else 0 }}">
+    {% if allow_other %}
+      <details class="keyword-details">
+        <summary>Keywords <span class="keyword-count" data-count aria-live="polite"></span></summary>
+        <div class="keyword-details-body">{{ keyword_options(true) }}</div>
+      </details>
+      {{ keyword_selection(selected) }}
+    {% else %}
+      <div class="dropdown">
+        <button type="button" class="btn btn-outline-secondary dropdown-toggle" id="browse-keywords"
+                data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">
+          Keywords <span class="keyword-count" data-count aria-live="polite"></span>
+        </button>
+        <div class="dropdown-menu keyword-overlay" aria-labelledby="browse-keywords">
+          {{ keyword_selection(selected) }}
+          {{ keyword_options(false) }}
+        </div>
+      </div>
+    {% endif %}
+  </div>
+{% endmacro %}
