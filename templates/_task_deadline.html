@@ -1,5 +1,6 @@
-{% if task.deadline is defined and task.deadline.isoformat is defined %}
-  <time datetime="{{ task.deadline.isoformat() }}" data-local-deadline>{{ task.deadline.strftime('%Y-%m-%d %H:%M UTC') }}</time>
+{% set date = displayed_date|default(task.deadline) %}
+{% if date is defined and date.isoformat is defined %}
+  <time datetime="{{ date.isoformat() }}" data-local-deadline>{{ date.strftime('%Y-%m-%d %H:%M UTC') }}</time>
 {% else %}
   <span>Unavailable</span>
 {% endif %}

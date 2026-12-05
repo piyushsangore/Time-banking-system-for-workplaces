@@ -1,0 +1,27 @@
+{% macro description_button(task) %}
+  <button type="button" class="btn btn-link description-trigger"
+          data-bs-toggle="modal" data-bs-target="#task-description" aria-haspopup="dialog"
+          data-task-title="{{ task.title }}" data-description-url="{{ url_for('tasks.task_description', task_id=task._id) }}">
+    View Description
+  </button>
+{% endmacro %}
+
+{% macro description_dialog() %}
+  <div class="modal fade" id="task-description" tabindex="-1" aria-labelledby="task-description-title" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h2 class="modal-title" id="task-description-title"></h2>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close description"></button>
+        </div>
+        <div class="modal-body" tabindex="0" role="region" aria-label="Description">
+          <p id="task-description-status" role="status"></p>
+          <div id="task-description-body"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+{% endmacro %}

@@ -1,0 +1,52 @@
+{% macro page_controls(page, filters, shown, label) %}
+  <div class="pagination-panel">
+    <div class="pagination-summary">
+      {% if shown %}
+        <p>Showing {{ page.offset + 1 }}–{{ page.offset + shown }} of {{ page.total }} {{ 'result' if page.total == 1 else 'results' }}</p>
+      {% else %}
+        <p>{{ page.total }} matching results</p>
+      {% endif %}
+      {% if page.total > page.shown %}
+        <p class="form-text">
+          {% if page.size == 'all' %}
+            All shows up to {{ page.limit }} results. Choose {{ page.sizes[:-1]|join(' or ') }} to see more pages.
+          {% else %}
+            Numbered pages cover the first {{ page.shown }} results. Narrow the filters to reach other records.
+          {% endif %}
+        </p>
+      {% endif %}
+    </div>
+    <nav class="filter-links page-sizes" aria-label="{{ label }} page size">
+      <span>Per page</span>
+      {% for size in page.sizes %}
+        <a href="{{ url_for(request.endpoint, **dict(filters, per_page=size)) }}"
+           class="btn btn-outline-secondary"{% if page.size == size %} aria-current="true"{% endif %}
+           aria-label="{{ 'Up to ' ~ page.all_limit ~ ' records' if size == 'all' else size ~ ' records per page' }}">{{ size|capitalize }}</a>
+      {% endfor %}
+    </nav>
+    {% if page.last > 1 %}
+      <nav class="page-links" aria-label="{{ label }} pages">
+        {% if page.number > 1 %}
+          <a class="btn btn-outline-secondary" href="{{ url_for(request.endpoint, **dict(filters, page=page.number - 1)) }}" rel="prev">Previous</a>
+        {% else %}
+          <span class="btn btn-outline-secondary disabled" aria-disabled="true">Previous</span>
+        {% endif %}
+        {% for number in page.links %}
+          {% if number is none %}
+            <span class="page-gap" aria-hidden="true">…</span>
+          {% elif number == page.number %}
+            <span class="btn btn-outline-secondary page-number" aria-current="page" aria-label="Page {{ number }}">{{ number }}</span>
+          {% else %}
+            <a class="btn btn-outline-secondary page-number" href="{{ url_for(request.endpoint, **dict(filters, page=number)) }}"
+               aria-label="Page {{ number }}{{ ', first page' if number == 1 else ', last page' if number == page.last else '' }}">{{ number }}</a>
+          {% endif %}
+        {% endfor %}
+        {% if page.number < page.last %}
+          <a class="btn btn-outline-secondary" href="{{ url_for(request.endpoint, **dict(filters, page=page.number + 1)) }}" rel="next">Next</a>
+        {% else %}
+          <span class="btn btn-outline-secondary disabled" aria-disabled="true">Next</span>
+        {% endif %}
+      </nav>
+    {% endif %}
+  </div>
+{% endmacro %}

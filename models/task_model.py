@@ -6,12 +6,16 @@ from bson.errors import InvalidId
 from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError
 
-from database import run_transaction, tasks_collection, users_collection
+from database import live_tasks_cache, run_transaction, tasks_collection, users_collection
 from models.credit_model import record_credit
 
+from models.task_discovery import (
+    BSON_DEADLINE, CACHEABLE, CACHE_FIELDS, FUTURE_DEADLINE, KeywordCountError, KeywordWriteConflict,
+    after_position, cache_projection, decrement_live_keyword_counts, normalize_keywords, record_keyword_use,
+)
 
-BSON_DEADLINE = {'$eq': [{'$type': '$deadline'}, 'date']}
-FUTURE_DEADLINE = {'$and': [BSON_DEADLINE, {'$gt': ['$deadline', '$$NOW']}]}
+
+MAX_DURATION_MINUTES = 2**53 - 1
 
 
 def task_user_references(user_id):
@@ -50,9 +54,21 @@ class TaskModel:
         credits: int | str | None,
         duration,
         deadline: datetime,
+        keywords=(),
     ):
+        if len(keywords) > 5:
+            raise TaskCreditError('Select at most five keywords.')
+        try:
+            selected = normalize_keywords(keywords)
+        except ValueError as error:
+            raise TaskCreditError(str(error)) from None
         creator_oid = cls._to_object_id(creator_id)
         credits = _positive_credits(credits)
+        if isinstance(duration, str) and duration.isascii() and duration.isdecimal() and len(duration) <= 16:
+            duration = int(duration)
+        if (isinstance(duration, bool) or not isinstance(duration, int)
+                or not 1 <= duration <= MAX_DURATION_MINUTES):
+            raise TaskCreditError('Enter a positive whole-number duration in minutes.')
         now = datetime.now(timezone.utc)
         if deadline.utcoffset() is None or deadline <= now:
             raise TaskCreditError('Choose a deadline in the future.')
@@ -67,6 +83,7 @@ class TaskModel:
             'acceptor_id': None,
             'status': 'live',
             'created_at': now,
+            'keywords': list(selected),
         }
 
         def post(session):
@@ -78,34 +95,61 @@ class TaskModel:
             if not account:
                 raise TaskCreditError('You do not have enough credits to post this task.')
             tasks_collection.insert_one(task_doc, session=session)
+            live_tasks_cache.insert_one(cache_projection(task_doc), session=session)
+            record_keyword_use(selected, session)
             record_credit(creator_oid, task_doc['_id'], 'task_posted', -credits, account['credits'], session)
 
-        run_transaction(post)
-        return task_doc
+        # A duplicate-key race during keyword creation can abort a transaction without a retry label.
+        for attempt in range(len(selected) + 1):
+            try:
+                run_transaction(post)
+                return task_doc
+            except KeywordWriteConflict:
+                if attempt == len(selected):
+                    raise
+            except KeywordCountError as error:
+                raise TaskCreditError(str(error)) from None
 
     @staticmethod
-    def get_live_tasks(viewer_id):
-        return tasks_collection.find({
-            'status': 'live',
-            'acceptor_id': None,
+    def live_query(viewer_id, field='created_at', *, keywords=(), match='all'):
+        query = {
             'creator_id': {'$nin': [*task_user_references(viewer_id), None]},
             '$expr': FUTURE_DEADLINE,
-        })
+        }
+        if keywords:
+            query['keywords'] = {'$all' if match == 'all' else '$in': list(keywords)}
+        if field == 'duration':
+            query['duration'] = {'$type': ['int', 'long'], '$gt': 0}
+        return query
+
+    @classmethod
+    def get_live_tasks(cls, viewer_id, field='created_at', direction=-1, *, keywords=(), match='all', after=None):
+        query = cls.live_query(viewer_id, field, keywords=keywords, match=match)
+        query.update(after_position(field, direction, after))
+        return live_tasks_cache.find(query, {'description': 0}).sort([(field, direction), ('_id', direction)]).limit(21)
 
     @classmethod
     def accept_task(cls, task_id, acceptor_id):
+        task_oid = cls._to_object_id(task_id)
         acceptor_oid = cls._to_object_id(acceptor_id)
-        return tasks_collection.find_one_and_update(
-            {
-                '_id': cls._to_object_id(task_id),
-                'status': 'live',
-                'acceptor_id': None,
-                'creator_id': {'$nin': [*task_user_references(acceptor_oid), None]},
-                '$expr': FUTURE_DEADLINE,
-            },
-            {'$set': {'acceptor_id': acceptor_oid, 'status': 'accepted'}},
-            return_document=ReturnDocument.AFTER,
-        )
+
+        def accept(session):
+            task = tasks_collection.find_one_and_update(
+                {
+                    '_id': task_oid,
+                    'status': 'live',
+                    'acceptor_id': None,
+                    'creator_id': {'$nin': [*task_user_references(acceptor_oid), None]},
+                    '$expr': FUTURE_DEADLINE,
+                },
+                {'$set': {'acceptor_id': acceptor_oid, 'status': 'accepted'}},
+                return_document=ReturnDocument.AFTER, session=session,
+            )
+            if task:
+                cls._remove_live_task(task, session)
+            return task
+
+        return run_transaction(accept)
 
     @classmethod
     def complete_task(cls, task_id, creator_id):
@@ -128,6 +172,7 @@ class TaskModel:
             if not result.matched_count:
                 raise TaskCreditError('Task is no longer available to complete.')
             cls._credit_user(task.get('acceptor_id'), task, 'task_completed', session)
+            live_tasks_cache.delete_one({'_id': task_oid}, session=session)
 
         run_transaction(complete)
 
@@ -169,24 +214,32 @@ class TaskModel:
         run_transaction(incomplete)
 
     @classmethod
-    def expire_old_tasks(cls, now, *, after_id=None, batch_size=50):
+    def expire_old_tasks(cls, now, *, after=None, batch_size=50):
         overdue = {'status': 'live', 'deadline': {'$lte': now}, '$expr': BSON_DEADLINE}
-        candidates = dict(overdue)
-        if after_id is not None:
-            candidates['_id'] = {'$gt': after_id}
-        tasks = list(tasks_collection.find(candidates, {'_id': 1}).sort('_id').limit(batch_size))
+        candidates = list(live_tasks_cache.find(
+            {'deadline': {'$lte': now}, **after_position('deadline', 1, after)}, {'deadline': 1},
+        ).sort([('deadline', 1), ('_id', 1)]).limit(batch_size))
+
+        def expire(task_id, session):
+            if cls._refund_task({**overdue, '_id': task_id}, 'expired', session):
+                return
+            source = tasks_collection.find_one({**CACHEABLE, '_id': task_id}, CACHE_FIELDS, session=session)
+            if source:
+                live_tasks_cache.replace_one({'_id': task_id}, cache_projection(source), session=session)
+            else:
+                live_tasks_cache.delete_one({'_id': task_id}, session=session)
 
         failed = 0
-        for task in tasks:
+        for candidate in candidates:
             try:
-                run_transaction(lambda session: cls._refund_task(
-                    {**overdue, '_id': task['_id']}, 'expired', session,
-                ))
+                run_transaction(lambda session: expire(candidate['_id'], session))
             except (TaskCreditError, PyMongoError):
                 failed += 1
 
-        next_id = tasks[-1]['_id'] if len(tasks) == batch_size else None
-        return next_id, failed
+        if len(candidates) < batch_size:
+            return None, failed
+        last = candidates[-1]
+        return (last['deadline'], last['_id']), failed
 
     @classmethod
     def _refund_task(cls, filters, status, session):
@@ -198,7 +251,19 @@ class TaskModel:
         )
         if task:
             cls._credit_user(task.get('creator_id'), task, f"task_{task['status']}", session)
+            if filters['status'] == 'live':
+                cls._remove_live_task(task, session)
+            else:
+                live_tasks_cache.delete_one({'_id': task['_id']}, session=session)
         return task
+
+    @staticmethod
+    def _remove_live_task(task, session):
+        try:
+            decrement_live_keyword_counts(task.get('keywords') or (), session)
+        except KeywordCountError as error:
+            raise TaskCreditError(str(error)) from None
+        live_tasks_cache.delete_one({'_id': task['_id']}, session=session)
 
     @classmethod
     def _credit_user(cls, recipient_id, task, transaction_type, session):

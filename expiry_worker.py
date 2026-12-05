@@ -20,11 +20,11 @@ def main():
     if not args.once:
         logging.info('Expiry worker started. Interval: %d seconds. Press Ctrl+C to stop.', args.interval)
 
-    after_id = None
+    after = None
     try:
         while True:
             try:
-                after_id, failed = TaskModel.expire_old_tasks(datetime.now(timezone.utc), after_id=after_id)
+                after, failed = TaskModel.expire_old_tasks(datetime.now(timezone.utc), after=after)
             except PyMongoError as error:
                 logging.warning('Could not read the expiry batch (%s).', type(error).__name__)
                 failed = 1

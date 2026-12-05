@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ problem.name }}{% endblock %}
+{% block heading %}{{ problem.name }}{% endblock %}
+{% block main_class %}form-page{% endblock %}
+{% block content %}
+  <section class="empty-state">
+    <p>{{ problem.description }}</p>
+    <a href="{{ url_for('tasks.dashboard' if g.user else 'auth.login') }}">Return to {{ 'Dashboard' if g.user else 'login' }}</a>
+  </section>
+{% endblock %}

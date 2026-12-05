@@ -17,3 +17,4 @@ class Config:
     MONGO_DB_NAME = os.getenv('MONGO_DB_NAME', 'timebank')
     DEBUG = os.getenv('FLASK_DEBUG', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
     SESSION_COOKIE_SECURE = os.getenv('SESSION_COOKIE_SECURE', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+    TIMEBANK_TIMING = os.getenv('TIMEBANK_TIMING', '0') == '1'
