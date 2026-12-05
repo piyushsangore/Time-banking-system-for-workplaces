@@ -1,6 +1,7 @@
 ﻿import os
 from pathlib import Path
 import re
+from html import unescape
 import subprocess
 import sys
 import unittest
@@ -74,7 +75,8 @@ class TransactionTests(unittest.TestCase):
             'MONGO_DB_NAME': f'timebank_test_{uuid4().hex}',
         }):
             from app import app
-            from database import client, credit_transactions, db, tasks_collection, users_collection
+            from database import auth_sessions, client, credit_transactions, db, keywords_collection, live_tasks_cache, tasks_collection, users_collection
+            from models.task_discovery import initialize_discovery
 
         cls.addClassCleanup(client.close)
         if not db.name.startswith('timebank_test_'):
@@ -85,12 +87,21 @@ class TransactionTests(unittest.TestCase):
         cls.app.config['TESTING'] = True
         cls.tasks, cls.users = tasks_collection, users_collection
         cls.transactions = credit_transactions
+        cls.sessions = auth_sessions
+        cls.cache, cls.keywords = live_tasks_cache, keywords_collection
+        initialize_discovery()
         for _ in range(2):
             result = app.test_cli_runner().invoke(args=['init-credit-history'])
             if result.exit_code:
                 raise RuntimeError('Could not initialize the isolated credit index.') from result.exception
+        result = app.test_cli_runner().invoke(args=['init-performance'])
+        if result.exit_code:
+            raise RuntimeError('Could not initialize the isolated task and session indexes.') from result.exception
 
     def setUp(self):
+        self.sessions.delete_many({})
+        self.cache.delete_many({})
+        self.keywords.delete_many({})
         self.transactions.delete_many({})
         self.tasks.delete_many({})
         self.users.delete_many({})
@@ -112,12 +123,15 @@ class TransactionTests(unittest.TestCase):
         return self.users.find_one({'name': name})
 
     def post_task(self, browser, credits='3', title='Review onboarding guide',
-                  deadline='2099-01-01T12:00', offset='0'):
-        data = {'title': title, 'description': 'Read the draft', 'duration': '2 hours', 'credits': credits}
+                  deadline='2099-01-01T12:00', offset='0', keywords=(), duration='120', description='Read the draft'):
+        data = {'title': title, 'description': description, 'credits': credits}
+        if duration is not None:
+            data['duration'] = duration
         if deadline is not None:
             data['deadline'] = deadline
         if offset is not None:
             data['deadline_offset'] = offset
+        data['keywords'] = list(keywords)
         return self.protected_post(browser, '/tasks/post', data)
 
     def live_task(self, title='Review onboarding guide', credits='3'):
@@ -125,9 +139,9 @@ class TransactionTests(unittest.TestCase):
         return self.tasks.find_one({'title': title})['_id']
 
     def make_overdue(self, task_id):
-        self.tasks.update_one({'_id': task_id}, {'$set': {
-            'deadline': datetime.now(timezone.utc) - timedelta(minutes=1),
-        }})
+        deadline = {'$set': {'deadline': datetime.now(timezone.utc) - timedelta(minutes=1)}}
+        self.tasks.update_one({'_id': task_id}, deadline)
+        self.cache.update_one({'_id': task_id}, deadline)
 
     def form_token(self, browser):
         self.assertEqual(browser.get('/login').status_code, 200)
@@ -171,8 +185,10 @@ class TransactionTests(unittest.TestCase):
 
     def as_creator(self):
         browser = self.app.test_client()
-        with browser.session_transaction() as session:
-            session['user_id'] = str(self.creator_id)
+        response = self.protected_post(browser, '/login', {
+            'email': 'creator@example.test', 'password': 'integration-test-passphrase',
+        })
+        self.assertEqual(response.location, '/dashboard')
         return browser
 
     def test_valid_post_debits_credits_and_adds_task_reference(self):
@@ -338,7 +354,7 @@ class TransactionTests(unittest.TestCase):
         update = self.tasks.find_one_and_update
 
         def accept_then_cancel(*args, **kwargs):
-            if kwargs.get('session') is not None:
+            if isinstance(args[1], list):
                 self.accept(self.helper, task_id)
             return update(*args, **kwargs)
 
@@ -357,7 +373,23 @@ class TransactionTests(unittest.TestCase):
             'email': 'CREATOR@example.test', 'password': 'integration-test-passphrase',
         }, follow=True)
         self.assertIn(b'Welcome Creator', response.data)
-        self.assertIn(b'Credits Available: <strong>10</strong>', response.data)
+        self.assertIn(b'class="balance-value">10<', response.data)
+
+    def test_guide_and_shared_navigation(self):
+        guest = self.app.test_client().get('/guide')
+        self.assertEqual(guest.status_code, 200)
+        self.assertIn(b'10 starting credits', guest.data)
+        self.assertIn(b'up to five keywords', guest.data)
+        self.assertNotIn(b'action="/logout"', guest.data)
+        guide = self.creator.get('/guide')
+        self.assertIn(b'href="/guide" aria-current="page"', guide.data)
+        self.assertIn(b'method="post" action="/logout"', guide.data)
+        self.assertIn(b'name="csrf_token"', guide.data)
+        self.assertIn(b'href="/credits/history"', guide.data)
+        error = self.creator.get('/tasks/browse?sort=unknown')
+        self.assertEqual(error.status_code, 400)
+        self.assertIn(b'<h1>Bad Request</h1>', error.data)
+        self.assertIn(b'Invalid task sort or matching option.', error.data)
 
     def test_creator_can_cancel_once_and_keep_task_history(self):
         task_id = self.live_task(credits='4')
@@ -518,13 +550,17 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.user('Creator')['credits'], 7)
 
     def test_legacy_bson_date_keeps_its_instant_and_invalid_date_is_ineligible(self):
+        from models.task_discovery import reconcile_cache
+
         task_id = self.live_task()
         legacy = datetime(2099, 1, 1, 15, 0)
         self.tasks.update_one({'_id': task_id}, {'$set': {'deadline': legacy}})
+        reconcile_cache()
         self.assertIn(b'2099-01-01 15:00 UTC', self.helper.get('/tasks/browse').data)
         self.assertEqual(self.tasks.find_one({'_id': task_id})['deadline'], legacy.replace(tzinfo=timezone.utc))
 
         self.tasks.update_one({'_id': task_id}, {'$unset': {'deadline': ''}})
+        reconcile_cache()
         self.assertNotIn(b'Review onboarding guide', self.helper.get('/tasks/browse').data)
         page = self.creator.get('/tasks/mine').data
         self.assertIn(b'>Unavailable<', page)
@@ -538,9 +574,9 @@ class TransactionTests(unittest.TestCase):
     def test_overdue_accepted_task_is_labelled_and_can_still_complete(self):
         task_id = self.accepted_task()
         self.make_overdue(task_id)
-        for browser in (self.creator, self.helper):
-            page = browser.get('/tasks/mine').data
-            self.assertIn(b'>Overdue<', page)
+        for browser, category in ((self.creator, 'created'), (self.helper, 'accepted')):
+            page = browser.get('/tasks/mine?category=' + category).data
+            self.assertIn(b'data-status="overdue">Overdue<', page)
             self.assertIn(b'>accepted<', page)
         self.assertEqual(self.run_worker_once().returncode, 0)
         self.assertEqual(self.user('Creator')['credits'], 7)
@@ -550,7 +586,7 @@ class TransactionTests(unittest.TestCase):
         self.complete(self.creator, task_id)
         self.assertEqual(self.tasks.find_one({'_id': task_id})['status'], 'completed')
         self.assertEqual(self.user('Helper')['credits'], 13)
-        self.assertNotIn(b'>Overdue<', self.creator.get('/tasks/mine').data)
+        self.assertNotIn(b'data-status="overdue">Overdue<', self.creator.get('/tasks/mine').data)
 
     def test_worker_restarts_and_handles_newly_overdue_tasks(self):
         first = self.live_task(title='First')
@@ -598,15 +634,17 @@ class TransactionTests(unittest.TestCase):
         self.make_overdue(eligible)
 
         now = datetime.now(timezone.utc)
-        after_id, failures = TaskModel.expire_old_tasks(now, batch_size=1)
-        self.assertEqual((after_id, failures), (failed, 1))
+        after, failures = TaskModel.expire_old_tasks(now, batch_size=1)
+        self.assertEqual((after[1], failures), (failed, 1))
         self.assertEqual(self.user('Creator')['credits'], 4)
-        after_id, failures = TaskModel.expire_old_tasks(now, after_id=after_id, batch_size=1)
-        self.assertEqual((after_id, failures), (eligible, 0))
+        after, failures = TaskModel.expire_old_tasks(now, after=after, batch_size=1)
+        self.assertEqual((after[1], failures), (eligible, 0))
         self.assertEqual(self.user('Creator')['credits'], 7)
         self.assertEqual(self.tasks.find_one({'_id': failed})['status'], 'live')
 
     def test_browse_legacy_visibility_and_no_eligible_tasks(self):
+        from models.task_discovery import reconcile_cache
+
         eligible = self.live_task(title='Visible future task', credits='1')
         self.tasks.update_one({'_id': eligible}, {'$set': {'creator_id': str(self.creator_id)}})
         overdue = self.live_task(title='Overdue unavailable', credits='1')
@@ -615,12 +653,13 @@ class TransactionTests(unittest.TestCase):
             task_id = self.live_task(title=f'Hidden {state}', credits='1')
             changes = {'acceptor_id': self.helper_id} if state == 'assigned' else {'status': state}
             self.tasks.update_one({'_id': task_id}, {'$set': changes})
+        reconcile_cache()
 
         self.assertNotIn(b'Visible future task', self.creator.get('/tasks/browse').data)
         page = self.helper.get('/tasks/browse')
         self.assertEqual(page.status_code, 200)
         self.assertIn(b'Visible future task', page.data)
-        self.assertIn(b'Posted by:</strong> Creator', page.data)
+        self.assertIn(b'<dt>Posted by</dt><dd>Creator</dd>', page.data)
         self.assertNotIn(b'Overdue unavailable', page.data)
         self.assertNotIn(b'Hidden ', page.data)
         self.accept(self.helper, eligible)
@@ -630,8 +669,12 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.tasks.find_one({'_id': overdue})['status'], 'live')
 
     def test_browse_database_failure_has_distinct_response(self):
-        with patch('models.task_model.TaskModel.get_live_tasks', side_effect=OperationFailure('test failure')):
-            response = self.helper.get('/tasks/browse')
+        with patch('models.task_model.TaskModel.live_query', side_effect=OperationFailure('test failure')):
+            with self.assertLogs(self.app.logger, level='WARNING') as logs:
+                response = self.helper.get('/tasks/browse')
+        self.assertIn('type=OperationFailure', logs.output[0])
+        self.assertIn('request_id=', logs.output[0])
+        self.assertNotIn('test failure', logs.output[0])
         self.assertEqual(response.status_code, 503)
         self.assertIn(b'Browse Tasks is temporarily unavailable', response.data)
         self.assertNotIn(b'No live tasks', response.data)
@@ -703,7 +746,7 @@ class TransactionTests(unittest.TestCase):
         from models.task_model import tasks_collection
         tasks_collection.update_one({'_id': task_id}, [{'$set': {'deadline': '$$NOW'}}])
         self.assertIn(b'Mark as Incomplete', self.creator.get('/tasks/mine').data)
-        self.assertNotIn(b'Mark as Incomplete', self.helper.get('/tasks/mine').data)
+        self.assertNotIn(b'Mark as Incomplete', self.helper.get('/tasks/mine?category=accepted').data)
         other = self.app.test_client()
         self.register(other, 'Other', 'other@example.test')
         for browser in (self.helper, other):
@@ -726,7 +769,7 @@ class TransactionTests(unittest.TestCase):
         self.tasks.update_one({'_id': task_id}, [{'$set': {'deadline': '$$NOW'}}])
         result = self.incomplete(self.creator, task_id, follow=True)
         self.assertIn(b'No helper reward was paid', result.data)
-        self.assertIn(b'>incomplete<', self.helper.get('/tasks/mine').data)
+        self.assertIn(b'>incomplete<', self.helper.get('/tasks/mine?category=accepted').data)
         self.assertIn(b'>incomplete<', self.creator.get('/tasks/mine').data)
         self.complete(self.creator, task_id)
         self.incomplete(self.creator, task_id)
@@ -860,12 +903,16 @@ class TransactionTests(unittest.TestCase):
                 'task_id': None, 'type': 'task_posted', 'amount': -1, 'balance_after': 500+i,
             })
         first = self.creator.get('/credits/history?filter=spent').data
-        self.assertNotIn(b'<td>500</td>', first)
-        self.assertIn(b'<td>520</td>', first)
-        next_page = re.search(rb'href="([^"]*before=[^"]*)">Older transactions', first).group(1)
-        older = self.creator.get(next_page.decode().replace('&amp;', '&')).data
-        self.assertIn(b'<td>500</td>', older)
-        self.assertNotIn(b'<td>520</td>', older)
+        self.assertNotIn(b'</span>500</td>', first)
+        self.assertIn(b'</span>520</td>', first)
+        next_page = re.search(rb'href="([^"]*page=2[^"]*)" rel="next"', first).group(1)
+        middle = self.creator.get(unescape(next_page.decode())).data
+        self.assertIn(b'Showing 11', middle)
+        older = self.creator.get('/credits/history?filter=spent&page=3').data
+        self.assertIn(b'</span>500</td>', older)
+        self.assertNotIn(b'</span>520</td>', older)
+        legacy = self.creator.get('/credits/history?filter=spent&before=test-page-10').data
+        self.assertIn(b'</span>500</td>', legacy)
         self.assertEqual(self.user('Creator')['credits'], 10)
 
     def test_login_and_logout_rotate_form_token(self):
@@ -878,6 +925,145 @@ class TransactionTests(unittest.TestCase):
         })
         self.assertEqual(response.location, '/dashboard')
         self.assertNotEqual(self.form_token(self.creator), before_login)
+
+    def test_session_revocation_rejects_previous_cookie_and_keeps_other_devices(self):
+        second_device = self.as_creator()
+        cookie_name = self.app.config['SESSION_COOKIE_NAME']
+        csrf = self.form_token(self.creator)
+        previous = self.creator.get_cookie(cookie_name)
+        self.assertEqual(self.protected_post(self.creator, '/logout').location, '/login')
+        self.assertEqual(self.creator.get('/dashboard').location, '/login')
+        self.assertEqual(second_device.get('/dashboard').status_code, 200)
+        fresh_browser = self.app.test_client()
+        fresh_browser.set_cookie(cookie_name, previous.value)
+        self.assertEqual(fresh_browser.post('/tasks/post', data={'csrf_token': csrf}).location, '/login')
+        fresh_browser.set_cookie(cookie_name, previous.value)
+        response = fresh_browser.get('/tasks/keywords', headers={'Accept': 'application/json'})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.tasks.count_documents({}), 0)
+
+    def test_failed_revocation_does_not_report_success(self):
+        with patch.object(self.sessions, 'delete_one', side_effect=OperationFailure('fixture failure')):
+            with self.assertLogs(self.app.logger, level='WARNING'):
+                response = self.protected_post(self.creator, '/logout')
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(b'Could not confirm sign-out', response.data)
+        self.assertNotIn(b'You have been logged out', response.data)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.creator.get('/dashboard').status_code, 200)
+
+    def test_expired_and_deleted_account_sessions_are_rejected(self):
+        from security import session_key
+
+        with self.creator.session_transaction() as session:
+            key = session_key(session['auth_token'])
+        self.sessions.update_one({'_id': key}, {'$set': {'expires_at': datetime.now(timezone.utc) - timedelta(seconds=1)}})
+        self.assertEqual(self.creator.get('/dashboard').location, '/login')
+        self.users.delete_one({'_id': self.helper_id})
+        self.assertEqual(self.helper.get('/dashboard').location, '/login')
+
+    def test_private_cache_headers_toasts_and_favicon(self):
+        for path in ('/login', '/register', '/dashboard', '/tasks/browse', '/tasks/mine', '/credits/history', '/tasks/keywords'):
+            self.assertEqual(self.creator.get(path).headers['Cache-Control'], 'no-store', path)
+        for path in ('/static/app.css', '/static/timebank.svg', '/favicon.ico'):
+            with self.creator.get(path) as first:
+                self.assertEqual(first.status_code, 200)
+                self.assertNotIn('no-store', first.headers['Cache-Control'])
+                with self.creator.get(path, headers={'If-None-Match': first.headers['ETag']}) as cached:
+                    self.assertEqual(cached.status_code, 304)
+        with self.creator.get('/favicon.ico') as icon:
+            self.assertEqual(icon.mimetype, 'image/svg+xml')
+        result = self.protected_post(self.creator, '/logout', follow=True)
+        self.assertEqual(result.headers['Cache-Control'], 'no-store')
+        self.assertIn(b'class="toast show flash-toast" data-category="info"', result.data)
+        self.assertIn(b'You have been logged out.', result.data)
+        self.assertIn('HttpOnly', result.headers['Set-Cookie'])
+        self.assertIn('SameSite=Lax', result.headers['Set-Cookie'])
+
+    def test_shared_page_sizes_caps_and_last_page(self):
+        from models.task_discovery import reconcile_cache
+        from pagination import Pagination
+
+        now = datetime.now(timezone.utc)
+        for index in range(55):
+            task = {
+                'creator_id': self.creator_id, 'title': f'Page example {index}', 'description': 'Notes',
+                'deadline': now + timedelta(days=1), 'created_at': now, 'status': 'live', 'acceptor_id': None,
+                'credits': 1, 'duration': index + 1, 'keywords': [],
+            }
+            self.tasks.insert_one(task)
+            self.transactions.insert_one({
+                '_id': f'demo-{index}', 'user_id': self.creator_id, 'task_id': task['_id'],
+                'type': 'task_posted', 'created_at': now, 'amount': -1, 'balance_after': 9,
+            })
+        reconcile_cache()
+        for browser, path in (
+            (self.helper, '/tasks/browse'), (self.creator, '/tasks/mine'), (self.creator, '/credits/history?filter=spent'),
+        ):
+            pattern = '&' if '?' in path else '?'
+            with self.subTest(path=path):
+                default = browser.get(path)
+                self.assertEqual(default.status_code, 200)
+                self.assertIn('Showing 1–10 of 55 results'.encode(), default.data)
+                self.assertIn(b'aria-current="true"\n           aria-label="10 records per page"', default.data)
+                self.assertIn(b'aria-label="20 records per page"', default.data)
+                self.assertNotIn(b'aria-label="5 records per page"', default.data)
+                for args, expected in (
+                    ('per_page=20&page=2', '21–40 of 55'), ('per_page=10&page=1', '1–10 of 55'),
+                    ('per_page=10&page=99999999', '51–55 of 55'), ('per_page=all&page=1', '1–50 of 55'),
+                ):
+                    page = browser.get(path + pattern + args)
+                    self.assertEqual(page.status_code, 200)
+                    self.assertIn(expected.encode(), page.data)
+                    if 'all' in args:
+                        self.assertIn(b'All shows up to 50 results. Choose 10 or 20', page.data)
+                for args in ('per_page=5', 'per_page=500', 'page=0', 'page=-1', 'page=text'):
+                    self.assertEqual(browser.get(path + pattern + args).status_code, 400)
+        capped = Pagination((1_000_000, '20'), 9000)
+        self.assertEqual((capped.shown, capped.offset), (5000, 4980))
+
+    def test_my_tasks_tab_status_historical_keywords_and_ownership(self):
+        overdue = self.live_task(title='Past editing')
+        completed = self.post_task(self.creator, title='Historical wording', keywords=['Copy editing'])
+        self.assertEqual(completed.location, '/dashboard')
+        editing_id = self.tasks.find_one({'title': 'Historical wording'})['_id']
+        self.accept(self.helper, editing_id)
+        self.complete(self.creator, editing_id)
+        self.accept(self.helper, overdue)
+        self.make_overdue(overdue)
+        active = self.live_task(title='Current review')
+        self.accept(self.helper, active)
+        self.assertNotIn(b'Past editing', self.helper.get('/tasks/mine').data)
+        self.assertNotIn(b'Past editing', self.helper.get('/tasks/mine?category=accepted&status=accepted').data)
+        overdue_page = self.helper.get('/tasks/mine?category=accepted&status=overdue')
+        self.assertIn(b'Past editing', overdue_page.data)
+        self.assertNotIn(b'Current review', overdue_page.data)
+        rows = self.helper.get('/tasks/mine?category=accepted&status=completed&keywords=copy+editing')
+        self.assertIn(b'Historical wording', rows.data)
+        self.assertNotIn(b'Current review', rows.data)
+        self.assertEqual(self.helper.get('/tasks/mine?category=accepted&status=cancelled').status_code, 400)
+        modified = self.helper.get(f'/tasks/mine?category=created&user_id={self.creator_id}')
+        self.assertNotIn(b'Historical wording', modified.data)
+        self.assertEqual(self.helper.get('/tasks/keywords?q=copy').json['options'][0]['display_name'], 'Copy editing')
+        self.assertEqual(self.helper.get('/tasks/keywords?q=copy&live=1').json['options'], [])
+
+    def test_acceptance_preserves_filters_and_clamps_empty_last_page(self):
+        self.users.update_one({'_id': self.creator_id}, {'$inc': {'credits': 1}})
+        for index in range(11):
+            response = self.post_task(self.creator, title=f'Fixture {index}', credits=1, keywords=['Editing'])
+            self.assertEqual(response.location, '/dashboard')
+        path = '/tasks/browse?per_page=10&keywords=editing&match=all&sort=oldest&page=2'
+        page = self.helper.get(path)
+        self.assertIn('Showing 11–11 of 11'.encode(), page.data)
+        task = self.tasks.find_one({'title': 'Fixture 10'})
+        response = self.protected_post(self.helper, f"/accept-task/{task['_id']}", {
+            'return_query': path.split('?')[1],
+        }, follow=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Showing 1–10 of 10'.encode(), response.data)
+        self.assertIn(b'Editing', response.data)
+        self.assertIn(b'Task accepted successfully.', response.data)
 
     def test_head_on_form_routes_is_read_only(self):
         for url in ('/register', '/login', '/tasks/post', '/post-task'):
@@ -901,7 +1087,369 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(response.location, '/dashboard')
         self.assertEqual(self.app.test_cli_runner().invoke(args=['init-credit-history']).exit_code, 0)
         page = browser.get('/credits/history').data
-        self.assertIn(b'Credits Available: <strong>37</strong>', page)
+        self.assertIn(b'Available credits</span><strong>37</strong>', page)
         self.assertIn(b'No recorded transactions', page)
         self.assertEqual(self.transactions.count_documents({'user_id': legacy['_id']}), 0)
         self.assertEqual(self.user('Legacy')['credits'], 37)
+
+    def test_cache_contains_only_projected_live_tasks(self):
+        self.assertEqual(self.post_task(self.creator, keywords=['Coding', 'Design']).location, '/dashboard')
+        task = self.tasks.find_one({})
+        cached = self.cache.find_one({'_id': task['_id']})
+        self.assertEqual(self.cache.count_documents({}), 1)
+        self.assertEqual(cached, {key: value for key, value in task.items() if key not in ('status', 'acceptor_id')})
+        self.accept(self.helper, task['_id'])
+        self.assertIsNone(self.cache.find_one({'_id': task['_id']}))
+        self.complete(self.creator, task['_id'])
+        self.assertIsNone(self.cache.find_one({'_id': task['_id']}))
+
+    def test_post_cache_keyword_and_ledger_failures_roll_back_every_write(self):
+        for collection, method in (
+            (self.cache, 'insert_one'), (self.keywords, 'update_one'), (self.transactions, 'insert_one'),
+        ):
+            with self.subTest(method=method):
+                with patch.object(collection, method, side_effect=OperationFailure('test write failure')):
+                    self.assertEqual(self.post_task(self.creator, keywords=['Coding']).location, '/tasks/post')
+                self.assertEqual(self.user('Creator')['credits'], 10)
+                self.assertEqual(self.user('Creator')['created_tasks'], [])
+                self.assertEqual(self.tasks.count_documents({}), 0)
+                self.assertEqual(self.cache.count_documents({}), 0)
+                self.assertEqual(self.keywords.count_documents({}), 0)
+                self.assertEqual(self.transactions.count_documents({}), 2)
+
+    def test_cache_removal_failure_rolls_back_acceptance_cancellation_and_expiry(self):
+        from models.task_model import TaskModel
+
+        task_id = self.live_task()
+        for action, actor in ((self.accept, self.helper), (self.cancel, self.creator)):
+            with patch.object(self.cache, 'delete_one', side_effect=OperationFailure('test removal failure')):
+                action(actor, task_id)
+            self.assertEqual(self.tasks.find_one({'_id': task_id})['status'], 'live')
+            self.assertEqual(self.user('Creator')['credits'], 7)
+        self.make_overdue(task_id)
+        with patch.object(self.cache, 'delete_one', side_effect=OperationFailure('test removal failure')):
+            self.assertEqual(TaskModel.expire_old_tasks(datetime.now(timezone.utc)), (None, 1))
+        self.assertEqual(self.tasks.find_one({'_id': task_id})['status'], 'live')
+        self.assertEqual(self.transactions.count_documents({'task_id': task_id}), 1)
+        self.assertIsNotNone(self.cache.find_one({'_id': task_id}))
+        self.assertEqual(TaskModel.expire_old_tasks(datetime.now(timezone.utc)), (None, 0))
+        self.assertIsNone(self.cache.find_one({'_id': task_id}))
+        self.assertEqual(self.user('Creator')['credits'], 10)
+
+    def test_cancel_and_incomplete_leave_no_cache_entry(self):
+        cancelled = self.live_task(title='Cancelled')
+        self.cancel(self.creator, cancelled)
+        self.cancel(self.creator, cancelled)
+        self.assertIsNone(self.cache.find_one({'_id': cancelled}))
+        self.assertEqual(self.user('Creator')['credits'], 10)
+        task_id = self.accepted_task()
+        self.make_overdue(task_id)
+        self.incomplete(self.creator, task_id)
+        self.assertIsNone(self.cache.find_one({'_id': task_id}))
+        self.assertEqual(self.user('Creator')['credits'], 10)
+
+    def test_reconciliation_backfills_legacy_and_overdue_tasks_without_financial_writes(self):
+        from models.task_discovery import initialize_discovery
+
+        self.assertEqual(self.post_task(self.creator, keywords=['Coding']).location, '/dashboard')
+        live = self.tasks.find_one({})
+        overdue = self.live_task(title='Legacy overdue')
+        self.make_overdue(overdue)
+        self.tasks.update_one({'_id': overdue}, {'$unset': {'keywords': ''}})
+        self.cache.delete_many({})
+        self.cache.insert_one({'_id': ObjectId()})
+        before = (list(self.tasks.find()), list(self.users.find()), list(self.transactions.find()))
+        self.assertEqual(initialize_discovery(), (2, 1))
+        self.assertEqual(initialize_discovery(), (2, 0))
+        self.assertEqual(self.cache.find_one({'_id': live['_id']})['keywords'], ['coding'])
+        self.assertEqual(self.cache.find_one({'_id': overdue})['keywords'], [])
+        self.assertEqual(self.keywords.find_one({'_id': 'coding'})['usage_count'], 1)
+        self.assertEqual(self.keywords.find_one({'_id': 'design'})['usage_count'], 0)
+        self.assertEqual((list(self.tasks.find()), list(self.users.find()), list(self.transactions.find())), before)
+
+    def test_expiry_repairs_stale_cache_without_refunding_non_overdue_sources(self):
+        from models.task_model import TaskModel
+
+        live = self.live_task(title='Live')
+        accepted = self.live_task(title='Accepted')
+        self.accept(self.helper, accepted)
+        past = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.cache.update_one({'_id': live}, {'$set': {'deadline': past}})
+        self.cache.insert_many([{'_id': accepted, 'deadline': past}, {'_id': ObjectId(), 'deadline': past}])
+        self.assertEqual(TaskModel.expire_old_tasks(datetime.now(timezone.utc)), (None, 0))
+        self.assertEqual(self.cache.count_documents({}), 1)
+        self.assertEqual(self.cache.find_one({'_id': live})['deadline'], self.tasks.find_one({'_id': live})['deadline'])
+        self.assertEqual(self.tasks.find_one({'_id': accepted})['status'], 'accepted')
+        self.assertEqual(self.user('Creator')['credits'], 4)
+        self.assertEqual(self.transactions.count_documents({'type': 'task_expired'}), 0)
+
+    def test_keyword_limits_validation_and_normalization(self):
+        for keywords in (['One', 'Two', 'Three', 'Four', 'Five', 'Six'],
+                         ['Coding', ' CODING '], ['  '], ['x' * 41], ['<script>']):
+            with self.subTest(keywords=keywords):
+                self.assertEqual(self.post_task(self.creator, keywords=keywords).location, '/tasks/post')
+                self.assertEqual(self.tasks.count_documents({}), 0)
+                self.assertEqual(self.keywords.count_documents({}), 0)
+                self.assertEqual(self.user('Creator')['credits'], 10)
+        chosen = ['  Data  Analysis  ', 'CODING', 'C++', 'Testing', 'Review']
+        self.assertEqual(self.post_task(self.creator, keywords=chosen).location, '/dashboard')
+        task = self.tasks.find_one({})
+        self.assertEqual(task['keywords'], ['data analysis', 'coding', 'c++', 'testing', 'review'])
+        self.assertEqual(self.cache.find_one({'_id': task['_id']})['keywords'], task['keywords'])
+        self.assertEqual(self.keywords.count_documents({'usage_count': 1}), 5)
+        self.cancel(self.creator, task['_id'])
+        self.assertEqual(self.keywords.count_documents({'usage_count': 1}), 5)
+
+    def test_keyword_options_search_popularity_and_read_only_other(self):
+        from models.task_discovery import initialize_discovery
+
+        initialize_discovery()
+        found = self.creator.get('/tasks/keywords?exact=+CODING+').json
+        self.assertEqual(found, {'_id': 'coding', 'display_name': 'Coding'})
+        self.assertEqual(self.creator.get('/tasks/keywords?exact=Data+Review').json['_id'], 'data review')
+        self.assertIsNone(self.keywords.find_one({'_id': 'data review'}))
+        self.post_task(self.creator, credits='1', keywords=['Data Review', found['_id']])
+        self.post_task(self.creator, credits='1', keywords=['DATA REVIEW', 'Data Brief'])
+        ranked = self.helper.get('/tasks/keywords?q=data').json['options']
+        self.assertEqual([option['_id'] for option in ranked], ['data review', 'data brief', 'data analysis'])
+        self.assertEqual(self.keywords.find_one({'_id': 'coding'})['display_name'], 'Coding')
+        first = self.helper.get('/tasks/keywords').json
+        self.assertEqual(len(first['options']), 20)
+        self.assertEqual(len(self.helper.get('/tasks/keywords?offset=20').json['options']), 2)
+        unused = [row['_id'] for row in self.keywords.find({'usage_count': 0}).sort([('usage_count', -1), ('_id', 1)])]
+        ranked_unused = [row['_id'] for row in first['options'][3:]]
+        self.assertEqual(ranked_unused, unused[:17])
+        self.assertEqual(self.helper.get('/tasks/keywords?offset=oops').status_code, 400)
+
+    def test_concurrent_keyword_creation_counts_both_postings(self):
+        from models.task_model import record_keyword_use
+
+        ready, worker = Barrier(2), local()
+
+        def count_once_before_retry(selected, session):
+            if not getattr(worker, 'started', False):
+                worker.started = True
+                ready.wait(timeout=10)
+            record_keyword_use(selected, session)
+
+        def post(browser):
+            return self.post_task(browser, credits='1', keywords=['Shared Keyword']).location
+
+        with patch('models.task_model.record_keyword_use', side_effect=count_once_before_retry):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(post, (self.creator, self.helper))), ['/dashboard', '/dashboard'])
+        self.assertEqual(self.keywords.count_documents({'_id': 'shared keyword'}), 1)
+        rows = self.keywords.find_one({'_id': 'shared keyword'})
+        self.assertEqual((rows['usage_count'], rows['live_task_count']), (2, 2))
+        self.assertEqual(self.cache.count_documents({'keywords': 'shared keyword'}), 2)
+
+    def test_browse_all_sorts_match_modes_clearing_and_cursor_pagination(self):
+        from models.task_discovery import reconcile_cache
+        from routes.task_routes import BROWSE_SORTS
+
+        now = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        docs = [
+            {'_id': ObjectId(), 'creator_id': self.creator_id, 'title': f'Page task {i:02}',
+             'credits': i % 3 + 1, 'duration': (i % 5 + 1) * 15, 'created_at': now + timedelta(minutes=i // 2),
+             'deadline': now + timedelta(days=2, minutes=i // 3), 'status': 'live',
+             'acceptor_id': None, 'keywords': ['coding', 'testing'] if i % 2 == 0 else ['coding']}
+            for i in range(23)
+        ]
+        legacy = {**docs[-1], '_id': ObjectId(), 'title': 'Legacy untagged task'}
+        del legacy['keywords']
+        self.tasks.insert_many([*docs, legacy])
+        reconcile_cache()
+
+        def titles(data):
+            return re.findall(rb'<div class="task-body">\s*<h2>([^<]+)</h2>', data)
+
+        for key, (field, direction, _) in BROWSE_SORTS.items():
+            with self.subTest(sort=key):
+                ordered = sorted(docs, key=lambda task: (task[field], task['_id']), reverse=direction == -1)
+                page = self.helper.get(f'/tasks/browse?keywords=coding&sort={key}')
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual(titles(page.data), [task['title'].encode() for task in ordered[:10]])
+                href = re.search(rb'href="([^"]+)" rel="next"', page.data).group(1)
+                following = self.helper.get(unescape(href.decode()))
+                self.assertEqual(titles(following.data), [task['title'].encode() for task in ordered[10:20]])
+                final = self.helper.get(f'/tasks/browse?keywords=coding&sort={key}&page=3')
+                self.assertEqual(titles(final.data), [task['title'].encode() for task in ordered[20:]])
+                anchor = ordered[9]
+                raw = anchor[field].isoformat() if isinstance(anchor[field], datetime) else anchor[field]
+                bookmarked = self.helper.get('/tasks/browse', query_string={
+                    'sort': key, 'keywords': 'coding', 'after': f"{raw}|{anchor['_id']}",
+                })
+                self.assertEqual(titles(bookmarked.data), [task['title'].encode() for task in ordered[10:30]])
+
+        all_page = self.helper.get('/tasks/browse?keywords=coding&keywords=testing&match=all&per_page=all')
+        self.assertEqual(len(titles(all_page.data)), 12)
+        any_page = self.helper.get('/tasks/browse?keywords=coding&keywords=testing&match=any')
+        self.assertEqual(len(titles(any_page.data)), 10)
+        self.assertNotIn(b'Legacy untagged task', any_page.data)
+        clear = re.search(rb'href="([^"]+)">Clear filters', any_page.data).group(1)
+        self.assertIn(b'Legacy untagged task', self.helper.get(unescape(clear.decode())).data)
+        self.assertIn(b'No available tasks match', self.helper.get('/tasks/browse?keywords=unknown').data)
+        for params in ('sort=bad', 'match=bad', 'after=bad', 'keywords=%3Cbad%3E'):
+            self.assertEqual(self.helper.get('/tasks/browse?' + params).status_code, 400)
+
+    def test_cache_worker_expires_backlog_immediately_on_startup(self):
+        task_id = self.live_task()
+        self.make_overdue(task_id)
+        with subprocess.Popen(
+            [sys.executable, '-B', 'expiry_worker.py', '--interval', '60'],
+            cwd=ROOT, env=self.worker_environment(), stderr=subprocess.DEVNULL,
+        ) as worker:
+            try:
+                until = monotonic() + 12
+                while (worker.poll() is None and monotonic() < until
+                       and self.tasks.find_one({'_id': task_id})['status'] == 'live'):
+                    sleep(0.1)
+                self.assertEqual(self.tasks.find_one({'_id': task_id})['status'], 'expired')
+                self.assertIsNone(self.cache.find_one({'_id': task_id}))
+                self.assertEqual(self.user('Creator')['credits'], 10)
+            finally:
+                if worker.poll() is None:
+                    worker.terminate()
+
+    def keyword_counts(self, key='coding'):
+        doc = self.keywords.find_one({'_id': key})
+        return doc['usage_count'], doc['live_task_count']
+
+    def test_live_counts_follow_authoritative_transitions_once(self):
+        for i in range(4):
+            self.assertEqual(self.post_task(self.creator, title=f'Counted {i}', credits='1',
+                                            keywords=['Coding']).location, '/dashboard')
+        ids = [self.tasks.find_one({'title': f'Counted {i}'})['_id'] for i in range(4)]
+        self.assertEqual(self.keyword_counts(), (4, 4))
+
+        self.accept(self.helper, ids[0])
+        self.accept(self.helper, ids[0])
+        self.assertEqual(self.keyword_counts(), (4, 3))
+        self.complete(self.creator, ids[0])
+        self.assertEqual(self.keyword_counts(), (4, 3))
+
+        self.accept(self.helper, ids[1])
+        self.make_overdue(ids[1])
+        self.incomplete(self.creator, ids[1])
+        self.assertEqual(self.keyword_counts(), (4, 2))
+
+        self.cancel(self.creator, ids[2])
+        self.cancel(self.creator, ids[2])
+        self.assertEqual(self.keyword_counts(), (4, 1))
+        self.make_overdue(ids[3])
+        for _ in range(2):
+            self.assertEqual(self.run_worker_once().returncode, 0)
+        self.assertEqual(self.keyword_counts(), (4, 0))
+
+    def test_live_counts_are_rolled_back_and_underflow_is_rejected(self):
+        from models.task_model import TaskModel
+
+        self.post_task(self.creator, keywords=['Coding'])
+        task = self.tasks.find_one({})
+        with patch.object(self.cache, 'delete_one', side_effect=OperationFailure('cache failure')):
+            self.accept(self.helper, task['_id'])
+            self.cancel(self.creator, task['_id'])
+        self.assertEqual(self.keyword_counts(), (1, 1))
+        self.assertEqual(self.tasks.find_one({'_id': task['_id']})['status'], 'live')
+        self.keywords.update_one({'_id': 'coding'}, {'$set': {'live_task_count': 0}})
+        response = self.accept(self.helper, task['_id'], follow=True)
+        self.assertIn(b'live keyword count is inconsistent', response.data)
+        self.cancel(self.creator, task['_id'])
+        self.make_overdue(task['_id'])
+        self.assertEqual(TaskModel.expire_old_tasks(datetime.now(timezone.utc)), (None, 1))
+        self.assertEqual(self.user('Creator')['credits'], 7)
+        self.assertEqual(self.keyword_counts(), (1, 0))
+        self.assertEqual(self.tasks.find_one({'_id': task['_id']})['status'], 'live')
+        self.assertEqual(self.transactions.count_documents({'task_id': task['_id']}), 1)
+
+        self.keywords.update_one({'_id': 'coding'}, {'$set': {'live_task_count': -1}})
+        response = self.post_task(self.creator, title='Should roll back', keywords=['Coding'])
+        self.assertEqual(response.location, '/tasks/post')
+        self.assertEqual(self.keyword_counts(), (1, -1))
+        self.assertIsNone(self.tasks.find_one({'title': 'Should roll back'}))
+        self.assertEqual(self.user('Creator')['credits'], 7)
+
+    def test_concurrent_lifecycle_requests_decrement_live_count_once(self):
+        from models.task_model import TaskModel, run_transaction
+
+        self.post_task(self.creator, keywords=['Coding'])
+        task_id = self.tasks.find_one({})['_id']
+        ready = Barrier(2)
+
+        def start(callback):
+            ready.wait(timeout=10)
+            return run_transaction(callback)
+
+        with patch('models.task_model.run_transaction', side_effect=start):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                accept = pool.submit(TaskModel.accept_task, task_id, self.helper_id)
+                cancel = pool.submit(self.cancel, self.creator, task_id)
+                accept.result()
+                cancel.result()
+        self.assertIn(self.tasks.find_one({'_id': task_id})['status'], ('accepted', 'cancelled'))
+        self.assertEqual(self.keyword_counts(), (1, 0))
+
+    def test_reconciliation_uses_distinct_keywords_in_stored_live_tasks(self):
+        from models.task_discovery import initialize_discovery
+
+        for name in ('Live', 'Overdue', 'Accepted'):
+            self.post_task(self.creator, title=name, credits='1', keywords=['Coding'])
+        overdue = self.tasks.find_one({'title': 'Overdue'})['_id']
+        stale = self.tasks.find_one({'title': 'Live'})['_id']
+        self.accept(self.helper, self.tasks.find_one({'title': 'Accepted'})['_id'])
+        self.make_overdue(overdue)
+        self.tasks.update_one({'_id': overdue}, {'$set': {'keywords': ['coding', 'coding']}})
+        self.cache.delete_one({'_id': stale})
+        self.keywords.update_one({'_id': 'coding'}, {'$set': {'live_task_count': -5}})
+        before = (list(self.tasks.find()), list(self.users.find()), list(self.transactions.find()))
+        for _ in range(2):
+            self.assertEqual(initialize_discovery(), (2, 0))
+            self.assertEqual(self.keyword_counts(), (3, 2))
+            self.assertEqual(self.keyword_counts('design'), (0, 0))
+            self.assertEqual(self.cache.count_documents({}), 2)
+        self.assertEqual((list(self.tasks.find()), list(self.users.find()), list(self.transactions.find())), before)
+
+    def test_browse_keyword_catalogue_omits_zero_but_preserves_existing_filter(self):
+        from models.task_discovery import initialize_discovery
+
+        initialize_discovery()
+        self.post_task(self.creator, keywords=['Coding'], credits='1')
+        self.post_task(self.creator, keywords=['Design'], credits='1')
+        all_options = self.helper.get('/tasks/keywords').json['options']
+        self.assertEqual(len(all_options), 20)
+        self.assertIn('bug', [option['_id'] for option in all_options])
+        browse = self.helper.get('/tasks/keywords?live=1').json['options']
+        self.assertEqual([(option['_id'], option['live_task_count']) for option in browse],
+                         [('coding', 1), ('design', 1)])
+        self.cancel(self.creator, self.tasks.find_one({'keywords': 'coding'})['_id'])
+        browse = self.helper.get('/tasks/keywords?live=1&q=cod').json['options']
+        self.assertEqual(browse, [])
+        results = self.helper.get('/tasks/browse?keywords=coding')
+        self.assertIn(b'value="coding"', results.data)
+        self.assertIn(b'No available tasks match the selected keywords.', results.data)
+        self.assertEqual(self.keyword_counts(), (1, 0))
+
+    def test_duration_validation_persists_minutes_and_escapes_modal_text(self):
+        for value in (None, '', '0', '-1', '2.5', '2 hours', '1e2', str(2**53)):
+            with self.subTest(duration=value):
+                self.assertEqual(self.post_task(self.creator, duration=value).location, '/tasks/post')
+                self.assertEqual(self.tasks.count_documents({}), 0)
+                self.assertEqual(self.user('Creator')['credits'], 10)
+        description = 'First paragraph.\\n\\n<b>Display this text literally.</b>'
+        self.assertEqual(self.post_task(self.creator, duration='25', description=description).location, '/dashboard')
+        task = self.tasks.find_one({})
+        self.assertIsInstance(task['duration'], int)
+        self.assertEqual(task['duration'], 25)
+        self.assertEqual(self.cache.find_one({'_id': task['_id']})['duration'], 25)
+        browse = self.helper.get('/tasks/browse')
+        self.assertIn(b'25 minutes', browse.data)
+        self.assertIn(b'View Description', browse.data)
+        self.assertNotIn(b'Display this text literally.', browse.data)
+        detail_url = f"/tasks/{task['_id']}/description"
+        data = self.helper.get(detail_url)
+        self.assertEqual(data.json, {'description': description})
+        self.assertEqual(data.headers['Cache-Control'], 'no-store')
+        self.cancel(self.creator, task['_id'])
+        self.assertEqual(self.helper.get(detail_url).status_code, 404)
+        self.assertEqual(self.creator.get(detail_url).json, {'description': description})
+        self.assertEqual(browse.data.count(b'id="task-description"'), 1)

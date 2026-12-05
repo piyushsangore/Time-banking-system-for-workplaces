@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Guide{% endblock %}
+{% block heading %}Timebank Guide{% endblock %}
+{% block intro %}<p>Learn how to ask for help, take on a task and manage your credits.</p>{% endblock %}
+{% block content %}
+  <div class="guide-layout">
+    <nav class="guide-nav" aria-label="On this page">
+      <h2>On this page</h2>
+      <a href="#time-banking">What is time banking?</a>
+      <a href="#getting-started">Getting started</a>
+      <a href="#posting">Posting a task</a>
+      <a href="#accepting">Finding and accepting tasks</a>
+      <a href="#completing">Completing tasks</a>
+      <a href="#cancelling">Cancellation and expiration</a>
+      <a href="#incomplete">Incomplete tasks</a>
+      <a href="#history">Credit history</a>
+      <a href="#faq">Frequently asked questions</a>
+    </nav>
+    <article class="guide-content">
+      <section id="time-banking">
+        <h2>What is time banking?</h2>
+        <p>Timebank helps coworkers exchange help using credits instead of money. Post a task when you need a hand, or take on a coworker’s task to earn the credits they offered.</p>
+      </section>
+      <section id="getting-started">
+        <h2>Getting started</h2>
+        <p><a href="{{ url_for('auth.register') }}">Create an account</a> with your name, email and password to receive 10 starting credits. After you <a href="{{ url_for('auth.login') }}">log in</a>, the Dashboard shows your available balance and links to post, find and manage tasks.</p>
+      </section>
+      <section id="posting">
+        <h2>Posting a task</h2>
+        <p>Give your task a clear title and describe what a good result looks like. Set a reward within your available credits, estimate the duration in whole minutes, and pick a future deadline in your local time. Add up to five keywords to help coworkers find the task.</p>
+        <p>Timebank reserves the reward when you post. If you have 10 available credits and offer 3, your available balance becomes 7.</p>
+      </section>
+      <section id="accepting">
+        <h2>Finding and accepting tasks</h2>
+        <p>Browse Tasks shows live tasks posted by coworkers. Sort by deadline, posting date, credits or estimated duration. Use the Keywords menu to search for topics, select Match all or Match any, then choose Apply.</p>
+        <p>Open View Description to read what’s needed. Choose Accept Task to take it on. You’ll find it under Accepted Tasks in My Tasks.</p>
+      </section>
+      <section id="completing">
+        <h2>Completing tasks</h2>
+        <p>When the work is done, the creator opens My Tasks and chooses Mark Completed. Timebank then pays the reserved reward to the helper. Acceptance assigns the task and leaves the reward reserved.</p>
+      </section>
+      <section id="cancelling">
+        <h2>Cancellation and expiration</h2>
+        <p>You can cancel an eligible live task in My Tasks to recover the reserved credits. When an unclaimed task passes its deadline, it disappears from Browse. The expiry worker handles the refund when it next processes the overdue task, so the balance may take time to update.</p>
+      </section>
+      <section id="incomplete">
+        <h2>Incomplete tasks</h2>
+        <p>An accepted task stays assigned after its deadline and appears as Overdue. The creator can still confirm completion if the work was done. If the work is unfinished, choose Mark as Incomplete to return the reserved credits to the creator. The helper earns no reward for an incomplete task.</p>
+      </section>
+      <section id="history">
+        <h2>Credit history</h2>
+        <p>Open Credit History to see the starting bonus and rewards under Earned, credits reserved for new tasks under Spent, and returned credits under Refunded. Balance after shows what was available immediately after each recorded transaction.</p>
+      </section>
+      <section id="faq" class="faq">
+        <h2>Frequently asked questions</h2>
+        <details><summary>Can I accept my own task?</summary><p>You can accept only tasks posted by other users.</p></details>
+        <details><summary>What if nobody accepts my task?</summary><p>It stays available until the deadline. The reserved credits return once the task is processed as expired.</p></details>
+        <details><summary>Can I cancel an accepted task?</summary><p>Cancellation is available for eligible live tasks. For an accepted task that goes overdue, the creator can mark it incomplete.</p></details>
+        <details><summary>What happens when a deadline passes?</summary><p>An unclaimed task disappears from Browse. An accepted task shows Overdue in My Tasks and waits for the creator to resolve it.</p></details>
+        <details><summary>When will I receive my credits?</summary><p>The creator’s Mark Completed action pays the helper.</p></details>
+        <details><summary>How many keywords can I add?</summary><p>You can add up to five keywords per task.</p></details>
+        <details><summary>Where can I see my credit transactions?</summary><p>Open <a href="{{ url_for('tasks.credit_history') }}">Credit History</a> from the main navigation or Dashboard.</p></details>
+      </section>
+    </article>
+  </div>
+{% endblock %}
